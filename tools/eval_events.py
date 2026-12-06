@@ -30,8 +30,11 @@ Authors: Blake Pennel
 Creation Date: 11/6/2026
 
 Ported to the SE2-P3 repository 11/17/2026 by Luke Reicherter with Claude Opus 5.5 for Sprint 2 (requirements 7 and 9); code unchanged from the team's wazeomatic development repository unless a Revision entry says otherwise
+
+Revision 12/06/2026 - Sprint 3 port from Blake Pennel's wazeomatic (998bad7) with Codex.
 """
 from __future__ import annotations
+
 """Evaluate the detection pipeline at the level that matters: hazard report events.
 
 Three views of the same model, in increasing order of realism:
@@ -54,7 +57,7 @@ Examples
     python tools/eval_events.py                                  # full val split, default model
     python tools/eval_events.py --limit 60                       # quick: 60 images per source
     python tools/eval_events.py --sweep --limit 40 --camera-sim
-    python tools/eval_events.py --model models/hazard_yolo11n_320.int8.onnx --data F:/dev/datasets/wazeomatic_hazards_640
+    python tools/eval_events.py --model models/hazard_yolo11s_v3.onnx --limit 120 --zoom-crop
     python tools/eval_events.py --skip-videos --skip-boxes       # events only
     python tools/eval_events.py --ensemble-model models/hazard_yolo11n_416.onnx --zoom-crop --track-iou 0.3
 
@@ -78,11 +81,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # allow running fr
 
 from wazeomatic.build import DetectorSpec, add_detector_args, build_detectors, build_hazard_detector  # noqa: E402
 from wazeomatic.fusion import parse_class_thresholds  # noqa: E402
-from wazeomatic.report_manager import ReportConfig, ReportManager  # noqa: E402
+from wazeomatic.report_manager import ReportConfig, ReportManager, default_label_floor_spec  # noqa: E402
 from wazeomatic.schema import DEFAULT_CLASS_TO_HAZARD, Detection  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATA = Path("F:/dev/datasets/wazeomatic_hazards")
+from wazeomatic.paths import merged_dataset  # noqa: E402
+
+DEFAULT_DATA = merged_dataset()
 SIZE_BUCKETS = (("small", 0.0, 24.0), ("medium", 24.0, 64.0), ("large", 64.0, float("inf")))
 BUCKET_NAMES = tuple(b[0] for b in SIZE_BUCKETS) + ("all",)
 # Known dataset source prefixes, longest first so "pothole_ivcnz" wins over "pothole".
@@ -429,15 +434,20 @@ def summarize_by_source(cases: Sequence[EventCase], hazard_types: Sequence[str])
 
 # ---------------------------------------------------------------------------- 3. video false positives
 def video_false_positives(video: Path, detectors: Sequence, cfg: ReportConfig, step: int,
-                          camera_sim: bool, max_frames: int | None, seed: int, auto_hood: bool = True) -> dict:
+                          camera_sim: bool, max_frames: int | None, seed: int, auto_hood: bool = True,
+                          light_guard: bool = True, hood_sides: bool = False) -> dict:
     from wazeomatic.hood import HoodEstimator
+    from wazeomatic.light_guard import LightGuard
     from wazeomatic.sources import CameraSim, VideoSource
 
     sim = CameraSim(seed=seed) if camera_sim else None
     src = VideoSource(video, step=step, max_frames=max_frames, sim=sim)
     ts_holder = {"t": 0.0}
-    rm = ReportManager(cfg, source="sim", clock=lambda: ts_holder["t"])
-    hood = HoodEstimator(min_frac=cfg.hood_frac) if auto_hood else None
+    # the pipeline's dark-state guard (light_guard.py), so a dark clip is scored as the app would run it
+    guard = LightGuard() if light_guard else None
+    rm = ReportManager(cfg, source="sim", clock=lambda: ts_holder["t"], guard=guard)
+    hood = HoodEstimator(min_frac=cfg.hood_frac, sides=hood_sides) if auto_hood else None
+    dark_frames = 0
     events: Counter = Counter()
     det_labels: Counter = Counter()
     details: list[dict] = []
@@ -452,7 +462,9 @@ def video_false_positives(video: Path, detectors: Sequence, cfg: ReportConfig, s
         det_labels.update(d.label for d in dets if d.label in cfg.class_to_hazard)
         if hood is not None:
             rm.set_hood_frac(hood.update(fr.image))
-        for ev in rm.update(dets, frame_index=fr.index):
+        if guard is not None:
+            dark_frames += guard.update(fr.ts, fr.image)
+        for ev in rm.update(dets):  # window in inference frames, not decoded ones (see Pipeline.process)
             events[ev.hazard_type] += 1
             if len(details) < 50:  # where and when, so a false event can be looked at in the clip
                 details.append({"hazard_type": ev.hazard_type, "label": ev.label, "confidence": round(ev.confidence, 3),
@@ -473,6 +485,8 @@ def video_false_positives(video: Path, detectors: Sequence, cfg: ReportConfig, s
         "mapped_detections_by_label": dict(det_labels),
         "event_details": details,
         "hood_frac_final": round(rm.hood_frac, 3),
+        "dark_frames": dark_frames,
+        "held_back_by_reason": rm.held_back_by_reason,
     }
 
 
@@ -558,23 +572,25 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--window", type=int, default=10)
     ap.add_argument("--report-conf", type=float, default=0.40)
     ap.add_argument("--cooldown", type=float, default=60.0)
-    ap.add_argument("--global-cooldown", type=float, default=5.0)
-    ap.add_argument("--report-class-conf", help="per-label hit floors for the report manager, e.g. cone=0.55")
+    ap.add_argument("--global-cooldown", type=float, default=60.0)
+    ap.add_argument("--report-class-conf", default=default_label_floor_spec(),
+                    help="per-label hit floors for the report manager, e.g. cone=0.55 "
+                         "(default: the shipped floors; pass an empty string for none)")
     ap.add_argument("--track-iou", type=float, default=0.0, help="> 0: spatial tracking in the report manager")
     ap.add_argument("--track-grow", type=float, default=1.5)
     ap.add_argument("--no-auto-hood", action="store_true",
                     help="videos: keep the fixed hood zone instead of learning the static bottom rows")
+    ap.add_argument("--hood-sides", action="store_true",
+                    help="videos: read the learnt hood line from the side quarters of the width (hood.py sides)")
+    ap.add_argument("--no-light-guard", action="store_true",
+                    help="videos: report in the dark too (no dark state, wazeomatic/light_guard.py)")
     return ap
 
 
 def load_class_to_hazard(classes_yaml: Path) -> dict[str, str]:
-    import yaml
+    from wazeomatic.schema import load_class_to_hazard as _load
 
-    m = dict(DEFAULT_CLASS_TO_HAZARD)
-    if classes_yaml.exists():
-        cfg = yaml.safe_load(classes_yaml.read_text(encoding="utf-8")) or {}
-        m.update(cfg.get("hazard_map", {}))
-    return m
+    return _load(classes_yaml)
 
 
 def main(argv=None) -> int:
@@ -616,7 +632,7 @@ def main(argv=None) -> int:
 
     results: dict = {
         "model": str(model_path), "stack": spec.describe(), "imgsz": imgsz, "labels": labels, "data": str(data),
-        "split": args.split, "detector_conf": args.conf, "detector_iou": args.iou, "threads": args.threads,
+        "split": args.split, "detector_conf": spec.conf, "detector_iou": args.iou, "threads": args.threads,
         "report_config": {k: v for k, v in base_cfg.items() if k != "class_to_hazard"},
         "hazard_types": hazard_types, "dataset": counts, "frames_per_clip": args.frames,
         "camera_sim": args.camera_sim, "seed": args.seed, "timings_s": {},
@@ -624,7 +640,7 @@ def main(argv=None) -> int:
     md: list[str] = [f"# Event-level evaluation: {model_path.name} (input {imgsz}) on {data.name}/{args.split}", "",
                      f"Detector stack: {spec.describe()}", "",
                      f"{counts['used']} of {counts['total']} images used ({counts['used_per_source']}); "
-                     f"detector conf {args.conf}, ReportConfig {results['report_config']}", ""]
+                     f"detector conf {spec.conf}, ReportConfig {results['report_config']}", ""]
     print(md[0], file=sys.stderr)
     print(f"[info] {counts['used']} images, per source {counts['used_per_source']}", file=sys.stderr)
 
@@ -668,7 +684,7 @@ def main(argv=None) -> int:
         if not args.skip_boxes:
             bm = box_metrics(gt_by_image, pred_by_image, list(dict.fromkeys(gt_labels + labels)))
             results["boxes"] = bm
-            md += ["## 1. Box metrics by size", "", box_metrics_markdown(bm, args.conf), ""]
+            md += ["## 1. Box metrics by size", "", box_metrics_markdown(bm, spec.conf), ""]
 
         if not args.skip_events:
             cfg = ReportConfig(**base_cfg)
@@ -711,7 +727,7 @@ def main(argv=None) -> int:
         detectors = [detector]
         coco = Path(args.coco_model)
         if coco.exists() and not args.no_coco:
-            detectors.append(OnnxDetector(coco, load_labels(coco), "coco", args.conf, args.iou, threads=args.threads))
+            detectors.append(OnnxDetector(coco, load_labels(coco), "coco", spec.conf, args.iou, threads=args.threads))
         else:
             print(f"[warn] COCO model not found at {coco}; videos use the hazard model only", file=sys.stderr)
         clips = sorted(Path(args.videos).glob("*.mp4"))
@@ -720,7 +736,8 @@ def main(argv=None) -> int:
             for sim in (False, True):
                 print(f"[info] video {clip.name} camera_sim={sim}", file=sys.stderr)
                 vres.append(video_false_positives(clip, detectors, ReportConfig(**base_cfg), args.video_step,
-                                                  sim, args.video_max_frames, args.seed, not args.no_auto_hood))
+                                                  sim, args.video_max_frames, args.seed, not args.no_auto_hood,
+                                                  not args.no_light_guard, args.hood_sides))
         results["videos"] = vres
         results["timings_s"]["videos"] = round(time.perf_counter() - t0, 1)
         if vres:
