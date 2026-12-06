@@ -21,6 +21,8 @@ Authors: Blake Pennel
 Creation Date: 11/6/2026
 
 Ported to the SE2-P3 repository 11/17/2026 by Luke Reicherter with Claude Opus 5.5 for Sprint 2 (requirements 7 and 9); code unchanged from the team's wazeomatic development repository
+
+Revision 12/06/2026 - Sprint 3 port from Blake Pennel's wazeomatic (998bad7) with Codex.
 */
 
 package com.wazeomatic.detector
@@ -41,7 +43,7 @@ data class CropRect(val x1: Int, val y1: Int, val x2: Int, val y2: Int) {
  * Second-pass region as normalized frame fractions. With a 1280x720 frame and a 640 px model
  * the full pass sees the scene at half resolution; the default crop (middle 50 % of the width,
  * 35-75 % of the height) is 640x288 px, so the second pass sees the road ahead at full
- * resolution. Costs one extra inference per model and frame.
+ * resolution. Costs one extra inference per zoomed model and frame.
  */
 data class ZoomCrop(val x1: Float, val y1: Float, val x2: Float, val y2: Float) {
 
@@ -86,6 +88,13 @@ data class ZoomCrop(val x1: Float, val y1: Float, val x2: Float, val y2: Float) 
             return ZoomCrop(v[0], v[1], v[2], v[3])
         }
 
+        /**
+         * Whether a model gets the second pass. The hazard model(s) always do; the COCO model
+         * only with the zoom_coco setting (same rule as wazeomatic/build.py).
+         */
+        fun appliesTo(modelName: String, zoomCoco: Boolean): Boolean =
+            zoomCoco || modelName.startsWith("hazard")
+
         /** The fractions actually covered by a rounded pixel rectangle. */
         fun fromRect(r: CropRect, frameW: Int, frameH: Int) = ZoomCrop(
             r.x1.toFloat() / frameW, r.y1.toFloat() / frameH, r.x2.toFloat() / frameW, r.y2.toFloat() / frameH,
@@ -111,5 +120,46 @@ data class ZoomCrop(val x1: Float, val y1: Float, val x2: Float, val y2: Float) 
             }
             return YoloDecoder.nms(boxes, conf, iouThres).map { dets[it] }
         }
+    }
+}
+
+/**
+ * Which frames run the zoom pass (zoom_every): 1 = every frame, n = every n-th (frames 1, 1 + n, ... as
+ * ZoomDetector(every=n) on the desktop), 0 = auto: every frame while the frames that run it stay inside
+ * [budgetMs] (the max_fps interval), every other frame while they don't (a slow phone in a busy scene). So
+ * the zoom pass only costs frames where frames are short of time.
+ */
+class ZoomSchedule(private val every: Int, private val budgetMs: Double) {
+    /** Smoothed caller-thread time of the frames that ran the zoom pass (ms). */
+    var zoomFrameMs = 0.0
+        private set
+    var halved = false
+        private set
+
+    /** Whether frame [index] (1 = the first) runs the zoom pass. */
+    fun take(index: Int): Boolean = when {
+        every == 1 -> true
+        every > 1 -> (index - 1) % every == 0
+        else -> !halved || (index - 1) % 2 == 0
+    }
+
+    /** The time of a frame that ran the zoom pass; returns a log line when auto mode switches. */
+    private var seen = 0
+
+    fun note(ms: Double): String? {
+        // the first frames make the sessions (a second or more on a slow phone): not what a frame costs
+        if (++seen <= WARMUP) return null
+        zoomFrameMs = if (zoomFrameMs == 0.0) ms else zoomFrameMs * 0.8 + ms * 0.2
+        if (every != 0) return null
+        // some hysteresis, so a frame time near the budget does not flip it every frame
+        val halve = if (halved) zoomFrameMs > budgetMs * 0.85 else zoomFrameMs > budgetMs
+        if (halve == halved) return null
+        halved = halve
+        return String.format(java.util.Locale.US, "zoom pass on %s: frames with it take %.0f ms, budget %.0f ms",
+            if (halve) "every other frame" else "every frame", zoomFrameMs, budgetMs)
+    }
+
+    companion object {
+        const val WARMUP = 3
     }
 }

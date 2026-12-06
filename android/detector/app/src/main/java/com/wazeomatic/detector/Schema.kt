@@ -33,6 +33,8 @@ Revision 11/17/2026 - Luke Reicherter and Claude Opus 5.5 (Sprint 2, requirement
 A description of how and why AI was used: Claude Opus 5.5 used to map a "debris" model class to HAZARD_ON_ROAD_OBJECT, as in schema.py
 How you validated and revised the AI output: Proofreading, and the schema check in tools/emulator/run_e2e.py that compares this table with schema.py
 The challenges or limitations you faced while using AI: None
+
+Revision 12/06/2026 - Sprint 3 port from Blake Pennel's wazeomatic (998bad7) with Codex.
 */
 
 package com.wazeomatic.detector
@@ -59,10 +61,24 @@ object Schema {
         HazardType("HAZARD_ON_ROAD_POTHOLE", "Hazard", "Pothole", "Pothole / road damage"),
         HazardType("HAZARD_ON_ROAD_CONSTRUCTION", "Hazard", "Construction", "Cones, work-zone signs, delineators"),
         HazardType("HAZARD_ON_ROAD_OBJECT", "Hazard", "Object", "Debris or object on the road"),
+        HazardType("HAZARD_ON_ROAD_TRAFFIC_LIGHT", "Hazard", "Broken traffic light",
+            "Signal head in view with no lamp lit for several seconds"),
         HazardType("HAZARD_SHOULDER_CAR_STOPPED", "Hazard", "Car on shoulder", "Vehicle stopped on the shoulder"),
         HazardType("HAZARD_SHOULDER_ANIMALS", "Hazard", "", "Animal on or near the road (plain Hazard; Waze removed the Animals subtype)"),
         HazardType("POLICE", "Police", "", "Police vehicle visible"),
+        HazardType("POLICE_OTHER_SIDE", "Police", "Other side", "Police vehicle on the opposite carriageway"),
         HazardType("CRASH", "Crash", "", "Crash / collision"),
+        HazardType("CRASH_OTHER_SIDE", "Crash", "Other side", "Crash scene on the opposite carriageway"),
+        HazardType("TRAFFIC_HEAVY", "Traffic", "Heavy", "Slow, dense traffic for a sustained stretch"),
+        HazardType("TRAFFIC_STANDSTILL", "Traffic", "Standstill", "Traffic not moving, not at a red light"),
+        HazardType("WEATHER_FOG", "Bad weather", "Fog", "Fog limiting visibility"),
+        HazardType("WEATHER_FLOOD", "Bad weather", "Flood", "Standing water across the road"),
+        HazardType("WEATHER_SLIPPERY", "Bad weather", "Slippery road", "Wet road in heavy rain"),
+        HazardType("WEATHER_ICE", "Bad weather", "Icy road", "Ice on the road surface"),
+        HazardType("WEATHER_UNPLOWED", "Bad weather", "Unplowed road", "Snow covering the lanes"),
+        HazardType("BLOCKED_LANE_LEFT", "Blocked lane", "Left lane", "Left lane blocked by a work zone or vehicle"),
+        HazardType("BLOCKED_LANE_CENTER", "Blocked lane", "Center lane", "Center lane blocked"),
+        HazardType("BLOCKED_LANE_RIGHT", "Blocked lane", "Right lane", "Right lane blocked"),
     ).associateBy { it.key }
 
     val DEFAULT_CLASS_TO_HAZARD: Map<String, String> = linkedMapOf(
@@ -73,15 +89,37 @@ object Schema {
         "delineator" to "HAZARD_ON_ROAD_CONSTRUCTION",
         "barricade" to "HAZARD_ON_ROAD_CONSTRUCTION",
         "worker" to "HAZARD_ON_ROAD_CONSTRUCTION",
-        "debris" to "HAZARD_ON_ROAD_OBJECT",   // Sprint 2 (7.2); COCO objects in the lane map here too
-        "police_vehicle" to "POLICE",
+        "police_vehicle" to "POLICE",          // the vehicle classifier's label for a police car
+        "debris" to "HAZARD_ON_ROAD_OBJECT",
+        "deer" to "HAZARD_SHOULDER_ANIMALS",
         // COCO classes used from the stock detector
         "dog" to "HAZARD_SHOULDER_ANIMALS",
         "horse" to "HAZARD_SHOULDER_ANIMALS",
         "sheep" to "HAZARD_SHOULDER_ANIMALS",
         "cow" to "HAZARD_SHOULDER_ANIMALS",
         "bear" to "HAZARD_SHOULDER_ANIMALS",
-        // car/truck/bus only become a hazard through the stopped-vehicle heuristic
+        // the stock COCO model calls a deer a giraffe now and then; on a North American road these are
+        // deer, elk or moose
+        "giraffe" to "HAZARD_SHOULDER_ANIMALS",
+        "zebra" to "HAZARD_SHOULDER_ANIMALS",
+        "elephant" to "HAZARD_SHOULDER_ANIMALS",
+        // scene-level labels (wazeomatic/scene.py): one whole-frame detection per frame while a condition holds
+        "scene_traffic_heavy" to "TRAFFIC_HEAVY",
+        "scene_traffic_standstill" to "TRAFFIC_STANDSTILL",
+        "scene_fog" to "WEATHER_FOG",
+        "scene_flood" to "WEATHER_FLOOD",
+        "scene_slippery" to "WEATHER_SLIPPERY",
+        "scene_ice" to "WEATHER_ICE",
+        "scene_unplowed" to "WEATHER_UNPLOWED",
+        "scene_crash" to "CRASH",
+        "scene_crash_other_side" to "CRASH_OTHER_SIDE",
+        "scene_police_other_side" to "POLICE_OTHER_SIDE",
+        "scene_lane_left" to "BLOCKED_LANE_LEFT",
+        "scene_lane_center" to "BLOCKED_LANE_CENTER",
+        "scene_lane_right" to "BLOCKED_LANE_RIGHT",
+        "scene_dark_signal" to "HAZARD_ON_ROAD_TRAFFIC_LIGHT",
+        "scene_car_on_shoulder" to "HAZARD_SHOULDER_CAR_STOPPED",
+        // car/truck/bus are not mapped: a vehicle becomes Car on shoulder only through ShoulderCars (opt in)
     )
 }
 
@@ -105,11 +143,21 @@ data class HazardEvent(
     val frameIndex: Int? = null,
     val bbox: BBox? = null,
     val label: String? = null,
-    val lat: Double? = null,
+    val lat: Double? = null,             // never filled in: positions are not recorded
     val lon: Double? = null,
+    // report offset (Odometer.kt, docs/sprint2.md): frame time from the first sighting of the track to this event,
+    // our speed at the event ("gps", or "camera" from the road fit) and the distance driven in between, null when
+    // unknown. Optional: an event without them (an older sender) is still valid
+    val sinceFirstSeenS: Double? = null,
+    val speedMps: Double? = null,
+    val speedSource: String? = null,
+    val travelledM: Double? = null,
     val schema: Int = SCHEMA_VERSION,
 ) {
     val waze: HazardType get() = Schema.HAZARD_TYPES.getValue(hazardType)
+
+    /** This event with lat / lon empty: what a sender over TCP put there is not kept. Twin of without_position. */
+    fun withoutPosition(): HazardEvent = if (lat == null && lon == null) this else copy(lat = null, lon = null)
 
     /** Same keys and order as HazardEvent.to_json() in schema.py. */
     fun toJson(): String {
@@ -134,6 +182,10 @@ data class HazardEvent(
         key("label"); sb.append(label?.let { quote(it) } ?: "null")
         key("lat"); sb.append(lat?.let { num(it) } ?: "null")
         key("lon"); sb.append(lon?.let { num(it) } ?: "null")
+        key("since_first_seen_s"); sb.append(sinceFirstSeenS?.let { num(it) } ?: "null")
+        key("speed_mps"); sb.append(speedMps?.let { num(it) } ?: "null")
+        key("speed_source"); sb.append(speedSource?.let { quote(it) } ?: "null")
+        key("travelled_m"); sb.append(travelledM?.let { num(it) } ?: "null")
         key("schema"); sb.append(schema)
         key("waze_category"); sb.append(quote(waze.wazeCategory))
         key("waze_subcategory"); sb.append(quote(waze.wazeSubcategory))
@@ -151,7 +203,8 @@ data class HazardEvent(
     )
 
     companion object {
-        /** Parses one JSON line as produced by schema.py (extra keys are ignored). */
+        /** Parses one JSON line as produced by schema.py (extra keys are ignored, missing ones take their defaults:
+         *  an older sender without the report-offset fields parses). */
         fun fromJson(line: String, defaultSource: String = "pi"): HazardEvent {
             val o = JSONObject(line)
             val type = o.getString("hazard_type")
@@ -171,6 +224,10 @@ data class HazardEvent(
                 label = if (has("label")) o.getString("label") else null,
                 lat = if (has("lat")) o.getDouble("lat") else null,
                 lon = if (has("lon")) o.getDouble("lon") else null,
+                sinceFirstSeenS = if (has("since_first_seen_s")) o.getDouble("since_first_seen_s") else null,
+                speedMps = if (has("speed_mps")) o.getDouble("speed_mps") else null,
+                speedSource = if (has("speed_source")) o.getString("speed_source") else null,
+                travelledM = if (has("travelled_m")) o.getDouble("travelled_m") else null,
                 schema = if (has("schema")) o.getInt("schema") else SCHEMA_VERSION,
             )
         }

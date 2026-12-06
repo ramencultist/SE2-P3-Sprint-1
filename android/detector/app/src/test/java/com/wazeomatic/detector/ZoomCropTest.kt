@@ -18,6 +18,8 @@ Authors: Blake Pennel
 Creation Date: 11/6/2026
 
 Ported to the SE2-P3 repository 11/17/2026 by Luke Reicherter with Claude Opus 5.5 for Sprint 2 (requirements 7 and 9); code unchanged from the team's wazeomatic development repository
+
+Revision 12/06/2026 - Sprint 3 port from Blake Pennel's wazeomatic (998bad7) with Codex.
 */
 
 package com.wazeomatic.detector
@@ -29,6 +31,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ZoomCropTest {
+    @Test
+    fun zoomPassIsForTheHazardModelsUnlessCocoIsOptedIn() {
+        assertTrue(ZoomCrop.appliesTo("hazard", zoomCoco = false))
+        assertTrue(ZoomCrop.appliesTo("hazard2", zoomCoco = false))
+        assertEquals(false, ZoomCrop.appliesTo("coco", zoomCoco = false))
+        assertTrue(ZoomCrop.appliesTo("coco", zoomCoco = true))
+        assertTrue(ZoomCrop.appliesTo("hazard", zoomCoco = true))
+    }
+
     private fun det(label: String, conf: Float, cx: Float, cy: Float, w: Float, h: Float, model: String = "hazard") =
         Detection(label, conf, BBox(cx, cy, w, h), model)
 
@@ -108,5 +119,32 @@ class ZoomCropTest {
         assertEquals(ZoomCrop.DEFAULT, Settings(zoomCrop = "true").zoomCropOrNull)
         assertNotNull(Settings(zoomCrop = "0.2,0.3,0.8,0.7").zoomCropOrNull)
         assertNull(Settings(zoomCrop = "garbage").zoomCropOrNull)
+    }
+}
+
+class ZoomScheduleTest {
+    @org.junit.Test
+    fun fixedSchedulesMatchTheDesktop() {
+        val every2 = ZoomSchedule(2, 167.0)
+        org.junit.Assert.assertEquals(listOf(true, false, true, false), (1..4).map { every2.take(it) })
+        val every1 = ZoomSchedule(1, 167.0)
+        repeat(10) { every1.note(500.0) }
+        org.junit.Assert.assertTrue((1..4).all { every1.take(it) })
+    }
+
+    @org.junit.Test
+    fun autoHalvesOnlyWhileFramesRunOverTheBudget() {
+        val s = ZoomSchedule(0, 167.0)
+        repeat(20) { s.note(125.0) }                       // a 720p road: inside the budget
+        org.junit.Assert.assertTrue((1..4).all { s.take(it) })
+        var line: String? = null
+        repeat(20) { s.note(212.0)?.let { l -> line = l } }     // a busy work zone
+        org.junit.Assert.assertTrue(s.halved)
+        org.junit.Assert.assertTrue(line!!.contains("every other frame"))
+        org.junit.Assert.assertEquals(listOf(true, false, true, false), (1..4).map { s.take(it) })
+        repeat(3) { s.note(150.0) }                        // just under the budget: hysteresis holds it
+        org.junit.Assert.assertTrue(s.halved)
+        repeat(20) { s.note(120.0) }
+        org.junit.Assert.assertFalse(s.halved)
     }
 }
