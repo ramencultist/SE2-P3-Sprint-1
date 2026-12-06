@@ -15,8 +15,11 @@ Authors: Blake Pennel
 Creation Date: 11/6/2026
 
 Ported to the SE2-P3 repository 11/17/2026 by Luke Reicherter with Claude Opus 5.5 for Sprint 2 (requirements 7 and 9); code unchanged from the team's wazeomatic development repository unless a Revision entry says otherwise
+
+Revision 12/06/2026 - Sprint 3 port from Blake Pennel's wazeomatic (998bad7) with Codex.
 """
 from __future__ import annotations
+
 """Box fusion for ensembles: combine detections from several models or passes.
 
 Two strategies:
