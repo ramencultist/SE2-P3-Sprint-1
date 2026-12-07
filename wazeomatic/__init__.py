@@ -13,7 +13,10 @@ How you validated and revised the AI output: Proofreading, and importing the pac
 The challenges or limitations you faced while using AI: None beyond keeping the package importable from both the scripts and the tests
 Authors: Blake Pennel
 Creation Date: 11/5/2026
+
+Revision 12/06/2026 - Sprint 3 port from Blake Pennel's wazeomatic (998bad7) with Codex.
 """
+
 """Wazeomatic: on-device hazard detection that drives automated Waze reports."""
 
 __version__ = "0.1.0"
